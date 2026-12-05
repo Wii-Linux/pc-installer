@@ -172,9 +172,23 @@ formatSize() {
 	printf '%s.%s%s\n' "$((size / unit))" "$tenths" "$suffix"
 }
 
+# $1 = description of what the disk is for (printed above the list)
+# $2 = optional disk to leave out (one that was already chosen for something else)
 select_disk() {
-	while [ -z "$all_bdevs" ]; do
+	_desc="$1"
+	_exclude="$2"
+
+	while true; do
+		_cands=""
+		for dev in $all_bdevs; do
+			[ "$dev" = "$_exclude" ] || _cands="$_cands $dev"
+		done
+		[ -n "$_cands" ] && break
+
 		printf "\033[1;31mNo eligible block devices found.\033[0m\n"
+		if [ -n "$_exclude" ]; then
+			printf 'No disks other than /dev/%s are connected.\n' "$_exclude"
+		fi
 		printf "Ensure a disk is connected, then press Enter to rescan (or 'q' to quit): "
 		read -r answer || input_closed
 		case "$answer" in
@@ -183,8 +197,10 @@ select_disk() {
 		rescan_bdevs
 	done
 
+	[ -n "$_desc" ] && printf '%s\n' "$_desc"
+
 	i=1
-	for dev in $all_bdevs; do
+	for dev in $_cands; do
 		size=$(cat "/sys/block/$dev/size")
 		size=$((size / 2))
 		size=$(formatSize "$size")
@@ -195,7 +211,13 @@ select_disk() {
 			removable=$(printf ' \033[32m(Removable)\033[0m')
 		fi
 
-		printf '[%s] /dev/%s - %s%s\n' "$i" "$dev" "$size" "$removable"
+		model=""
+		if [ -f "/sys/block/$dev/device/model" ]; then
+			model=$(sed 's/[[:space:]]*$//' "/sys/block/$dev/device/model")
+			[ -n "$model" ] && model=" [$model]"
+		fi
+
+		printf '[%s] /dev/%s - %s%s%s\n' "$i" "$dev" "$size" "$model" "$removable"
 		i=$((i + 1))
 	done
 	i=1
@@ -208,7 +230,7 @@ select_disk() {
 		q|Q|quit|Quit|QUIT) user_quit ;;
 	esac
 
-	for dev in $all_bdevs; do
+	for dev in $_cands; do
 		if [ "$i" = "$devnum" ]; then
 			selection=$dev
 			return 0
@@ -409,28 +431,54 @@ validate_and_select_part() {
 	done
 }
 
-select_root_disk() {
+# Ask whether everything goes on one device, then pick the device(s).
+# Sets boot_blkdev, rootfs_blkdev and separate_sd_and_rootfs.
+select_disks() {
 	while true; do
-		printf "\033[33mYou can store \033[32mthe rootfs\033[33m (the actual system files and user data) on a different device.\n"
-		printf "This, however, is highly experimental, and will disable the auto-partitioning feature of this script.\n"
-		printf "Would you like to store the boot files and rootfs on separate devices?\033[0m [y/N/q] "
-		read -r yesno || input_closed
-		case "$yesno" in
-			y|Y|yes|YES) separate_sd_and_rootfs=true; break ;;
-			n|N|no|NO|"") separate_sd_and_rootfs=false; break ;;
+		printf "\033[33mWhere would you like to install Wii Linux?\033[0m\n"
+		printf '  [1] Everything on one device (the SD Card)\n'
+		printf '  [2] Boot files on the SD Card, rootfs on a \033[32mseparate device\033[0m (e.g. a USB drive)\n'
+		printf "Select an option (or 'q' to quit) [1]: "
+		read -r layout || input_closed
+		case "$layout" in
+			1|"") separate_sd_and_rootfs=false; break ;;
+			2) separate_sd_and_rootfs=true; break ;;
 			q|Q|quit|Quit|QUIT) user_quit ;;
 			*) printf "\033[1;31mInvalid option, please try again\033[0m\n" ;;
 		esac
 	done
 
 	if [ "$separate_sd_and_rootfs" = "true" ]; then
-		while ! select_disk; do
+		printf "\033[1;33mNote: installing the rootfs on a separate device is highly experimental.\033[0m\n"
+		printf "Automatic partitioning is not available for it, so both devices must already\n"
+		printf "be partitioned.  You will pick a partition on each of them.\n"
+		echo
+
+		printf "\033[33mFirst, select the disk for the \033[32mboot files\033[33m (your Wii's \033[32mSD Card\033[33m).\033[0m\n"
+		while ! select_disk ""; do
+			printf "\033[1;31mInvalid option, please try again\033[0m\n"
+			rescan_bdevs
+		done
+		boot_blkdev="$selection"
+		echo
+
+		printf '\033[33mNow, select the disk for the \033[32mrootfs\033[33m (the system files and user data, e.g. your USB drive).\n'
+		printf '/dev/%s is already used for the boot files, so it is not listed.\033[0m\n' "$boot_blkdev"
+		while ! select_disk "" "$boot_blkdev"; do
 			printf "\033[1;31mInvalid option, please try again\033[0m\n"
 			rescan_bdevs
 		done
 		rootfs_blkdev="$selection"
+		echo
 	else
+		printf "\033[33mWe now need to know where your \033[32mSD Card\033[33m is.\033[0m\n"
+		while ! select_disk ""; do
+			printf "\033[1;31mInvalid option, please try again\033[0m\n"
+			rescan_bdevs
+		done
+		boot_blkdev="$selection"
 		rootfs_blkdev="$boot_blkdev"
+		echo
 	fi
 }
 
@@ -894,12 +942,16 @@ manual_install() {
 		exit 1
 	fi
 
-	printf "\033[33mWe now need to know \033[32mwhat partition to store the boot files\033[33m in.\033[0m\n"
-	validate_and_select_part "$boot_blkdev" "boot"
-	boot_blkdev="/dev/$selection"
+	boot_disk="$boot_blkdev"
+	root_disk="$rootfs_blkdev"
 
-	printf "\033[33mWe now need to know \033[32mwhat partition to store the root filesystem\033[33m in.\033[0m\n"
-	validate_and_select_part "$rootfs_blkdev" "root"
+	printf '\033[33mWe now need to know \033[32mwhat partition to store the boot files\033[33m in (on /dev/%s).\033[0m\n' "$boot_disk"
+	validate_and_select_part "$boot_disk" "boot"
+	boot_blkdev="/dev/$selection"
+	echo
+
+	printf '\033[33mWe now need to know \033[32mwhat partition to store the root filesystem\033[33m in (on /dev/%s).\033[0m\n' "$root_disk"
+	validate_and_select_part "$root_disk" "root"
 	rootfs_blkdev="/dev/$selection"
 
 	if [ "$boot_blkdev" = "$rootfs_blkdev" ]; then
@@ -1165,14 +1217,7 @@ fi
 printf 'We need to gather some info about where you would like to install to...\n'
 rescan_bdevs
 
-printf "\033[33mWe now need to know where your \033[32mSD Card\033[33m is.\033[0m\n"
-while ! select_disk; do
-	printf "\033[1;31mInvalid option, please try again\033[0m\n"
-	rescan_bdevs
-done
-boot_blkdev="$selection"
-
-select_root_disk
+select_disks
 
 if [ "$separate_sd_and_rootfs" = "false" ]; then
 	while true; do
