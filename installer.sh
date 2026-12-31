@@ -495,6 +495,7 @@ clean_disk() {
 		# known unmounted successfully
 		wipefs -a "/dev/$dev"
 	done
+	dd if=/dev/zero of="/dev/$1" bs=1M count=1 conv=fsync
 }
 
 mount_in_tmpdir_or_die() {
